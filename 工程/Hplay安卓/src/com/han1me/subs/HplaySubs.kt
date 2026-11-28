@@ -50,8 +50,42 @@ object HplaySubs {
     fun load(page: Int = 1): Page {
         val html = runCatching { HanimeClient.htmlOf("/subscriptions?page=$page") }
             .getOrElse { t -> return Page(emptyList(), emptyList(), "请求失败：${t.message ?: t}") }
+        // ★★★ 第 357 轮（真机：滚到底永远不加页）：**登录重定向页必须认出来**。
+        //
+        // 现象：App 里第 1 页有内容，滚到底却永远停在"没有更多了"，日志里
+        // 只有 page=1 的请求。
+        //
+        // 真因：hanime1.me 对**未登录**的 /subscriptions 不是回 401，而是回
+        // **HTTP 200 + 一个 meta refresh 跳 /login 的空壳页（342 字节）**。
+        // 我们把它当正常页面解析 → 0 个视频 → 上层判"空页 = 到底"。
+        // 而第 1 页之所以有内容，是因为那是**带 cookie 的**请求；
+        // 一旦某次请求没带上 cookie（或 cookie 过期），后续所有页都会静默变空。
+        //
+        // 现在显式识别它：这种页面**不是"到底"**，是"登录态没了"。
+        if (isLoginRedirect(html)) {
+            return Page(
+                emptyList(), emptyList(),
+                "订阅需要登录：服务端把第 " + page + " 页重定向到了 /login（登录态可能已过期）",
+            )
+        }
         return runCatching { parse(html) }
             .getOrElse { t -> Page(emptyList(), emptyList(), "解析失败：${t.message ?: t}") }
+    }
+
+    /**
+     * 这一页是不是"跳登录"的空壳（第 357 轮）。
+     *
+     * 判据两条任一命中即可（都比"正文长度"可靠）：
+     *   · 含 meta refresh 且目标是 /login；
+     *   · 正文里出现 "Redirecting to https://hanime1.me/login"。
+     */
+    internal fun isLoginRedirect(html: String): Boolean {
+        if (html.isBlank()) return true
+        val hasLoginUrl = html.contains("/login")
+        if (!hasLoginUrl) return false
+        return html.contains("Redirecting to", ignoreCase = true) ||
+            Regex("<meta[^>]+http-equiv=[\"']refresh[\"'][^>]*url=[\"']?[^\"'>]*/login", RegexOption.IGNORE_CASE)
+                .containsMatchIn(html)
     }
 
     /**

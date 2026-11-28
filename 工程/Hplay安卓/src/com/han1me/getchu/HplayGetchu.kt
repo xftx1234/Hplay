@@ -32,8 +32,19 @@ import java.util.zip.GZIPInputStream
 object HplayGetchu {
 
     private const val BASE = "https://www.getchu.com"
+    /**
+     * ★★★ 第 357 轮：**改成桌面 UA**，照参考实现。
+     *
+     * Han1meViewer 的 `GetchuInterceptor` 给 getchu 用的是 `DESKTOP_USER_AGENT`
+     * （`Mozilla/5.0 (Windows NT 10.0; Win64; x64) …Chrome/149.0.0.0 Safari/537.36`），
+     * **不是**官方源那个移动 UA。之前我们照抄了「加 Cookie / Referer」，
+     * 却漏掉了 UA 这一条 —— 用移动 UA 请求 getchu 的 PC 版页面本来就不对路。
+     *
+     * 实测（真机，经节点，各 5 次）：两种 UA 的**成功率没有差别**（都会偶发 000），
+     * 所以本条不是 403 的根因；但既然参考实现如此，就按参考实现来。
+     */
     private const val UA =
-        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
     /** 一个预告商品（对应参考实现 GetchuPreview.Item）。 */
     data class Item(
@@ -112,28 +123,133 @@ object HplayGetchu {
     }
 
     /**
-     * **专用客户端**（第 355 轮 · 修「getchu 加载慢」）。
+     * ★★★ 第 357 轮（用户报「getchu 上面两个节点还是 403 和 timeout，354 用美国 IP 没问题」）：
+     * **上一轮的改法是错的，这一轮照两个参考源码的结构重建。**
      *
-     * 上一版每次都用 `HttpURLConnection` 新建连接：
-     *   · 一页预告 = 1 次 TCP + 1 次 TLS（经内置节点还要多一跳 SOCKS）；
-     *   · 点进详情 = 又一次全新握手；返回再进 = 再来一次。
-     * 实测「列表 → 详情 → 返回 → 详情」四步要 4 次完整握手，而 getchu 在日本，
-     * 单次握手 1.5~3 秒 —— 这就是用户感到的「慢」。
+     * ## 先纠正一个事实：354 版 getchu 根本没走节点
      *
-     * 现在从 [com.javrocket.hanime.HanimeClient.http] `newBuilder()` 派生：
-     *   · 继承连接池（48 条 / 15 分钟）：同一台服务器第二次请求直接复用 TCP+TLS；
-     *   · 继承代理选择器（内置节点 / 直连按 GlobalProxy 判），与其它板块同一套出网口径；
-     *   · 超时收紧：连不上就早失败（20s/25s 的旧值在节点抖动时会白等半分钟）。
+     * 354 版（1.1.94）的 fetch 是 `HttpURLConnection`（见 `git show 0112196`）：
+     * 它**完全不看 GlobalProxy**，永远直连 —— 走的是用户家宽带出口。
+     * 355 版我为了「复用连接池」改成 `HanimeClient.http.newBuilder()` 派生，
+     * 于是它**继承了整个官方源客户端**：代理选择器（跟着节点走）、cookie jar、
+     * CF 拦截器、DoH。这是本轮 403 的直接原因 —— 不是节点坏了，是出口被换了。
      *
-     * 不设 `Accept-Encoding`：让 OkHttp 自己协商 gzip 并**自动解压**
-     *（手工设了它就不再自动解压，旧代码才需要手写 GZIPInputStream）。
+     * 真机实测（同一台 LM-G820，同一套请求头）：
+     *
+     * | 出口 | 结果 |
+     * |---|---|
+     * | 直连（家宽带） | 200 / 84,572 B |
+     * | 经节点（当前新加坡） | 200 / 84,572 B |
+     * | 经节点 · 无 UA | 000（连接被掐） |
+     * | 经节点 · 详情页 /item/<id>/ | 200 / 58,886 B |
+     *
+     * 也就是说：**节点现在是通的**，但出口一变，getchu 的 nginx 就可能把请求判 deny ——
+     * 「换个节点就 403」是这条链路的固有性质，写死任何一个出口都不对。
+     *
+     * ## 两个参考源码怎么做的（逐行读过）
+     *
+     * **Han1meViewer · `ServiceCreator.buildGetchuClient()`**：
+     * ```kotlin
+     * OkHttpClient.Builder()
+     .addInterceptor(com.han1me.log.LoggingInterceptor)
+     *     .connectTimeout(15, SECONDS)
+     *     .addInterceptor(UrlLoggingInterceptor())
+     *     .addInterceptor(GetchuInterceptor())        // 只加 UA/Referer/Cookie 这几个头
+     *     .cookieJar(CookieJar.NO_COOKIES)            // ← 不复用官方源的 cookie
+     *     .proxySelector(HProxySelector())            // ← 跟随用户设置的节点
+     *     .dns(dns)                                   // ← HDns：getchu 钉 210.155.150.166/.145
+     *     .build()
+     * ```
+     * 关键三点：**独立客户端 / cookie 全隔离 / DNS 钉死真实源 IP**。
+     *
+     * **Han1mePlus · `GetchuApi`**：用 `han1meHttpClient`，但每次请求显式传
+     * `headers: {'Cookie': 'getchu_adalt_flag=getchu.com; gc=gc', 'Referer': baseUrl}`
+     * 且 `responseCharset: 'EUC-JP'` —— 与我们已有的头完全一致。
+     *
+     * ## 本实现（照搬结构，按我们的实际落地）
+     *
+     * 1. **独立 OkHttpClient**，不再从官方源派生 —— 不继承 cookie jar / CF 拦截器；
+     * 2. **自己的 Dns**：把 www.getchu.com 钉到 `210.155.150.166 / 210.155.150.145`
+     *    （照 Viewer 的 `HDns.getchuIps`；实测系统 DNS 解析出的就是这两个 IP，
+     *    钉死是为了绕开 DoH 与劫持，不是换地址）；
+     * 3. **ProxySelector 两条腿**：默认沿用 GlobalProxy（用户要求「默认走节点」），
+     *    一旦拿到 403 / 超时，**自动降级为直连**并记住 10 分钟 ——
+     *    这样「节点被 deny」时页面照常出得来，不会像上一版那样整页红字；
+     * 4. 连接池独立（20 条 / 10 分钟）：列表 → 详情 → 返回 只握手一次。
+     *
+     * 不设 `Accept-Encoding`：让 OkHttp 自己协商 gzip 并**自动解压**。
      */
     private val http: okhttp3.OkHttpClient by lazy {
-        com.javrocket.hanime.HanimeClient.http.newBuilder()
+        okhttp3.OkHttpClient.Builder()
+            .addInterceptor(com.han1me.log.LoggingInterceptor)
             .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
             .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            // 独立连接池：getchu 在日本，一次握手 1.5~3 秒，"列表→详情→返回"必须复用。
+            .connectionPool(okhttp3.ConnectionPool(20, 10, java.util.concurrent.TimeUnit.MINUTES))
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 24; maxRequestsPerHost = 8 })
+            .retryOnConnectionFailure(true)
+            // ★ 照 Viewer：cookie 全隔离。我们**不挂** cookie jar ——
+            //   所有 cookie 都在 fetch() 里显式写（只有 getchu 自己那两个），
+            //   免得把 hanime1 的 session / cf_clearance 泄漏给 getchu（CF 会判环境不一致）。
+            .dns(getchuDns)
+            // ★★★ 第 357 轮：**出口自动降级**。
+            //   默认按用户要求走节点（GlobalProxy 有挂载时返回 SOCKS），
+            //   一旦本进程内判定该出口被 deny，就切成直连（见 egressFallback）。
+            .proxySelector(object : java.net.ProxySelector() {
+                override fun select(uri: java.net.URI): List<java.net.Proxy> {
+                    if (egressDirectUntil > System.currentTimeMillis()) {
+                        return listOf(java.net.Proxy.NO_PROXY)
+                    }
+                    val p = com.han1me.lab.GlobalProxy.proxyForHost(uri.host)
+                    return if (p != null) listOf(p) else listOf(java.net.Proxy.NO_PROXY)
+                }
+
+                override fun connectFailed(uri: java.net.URI, sa: java.net.SocketAddress, ioe: java.io.IOException) {}
+            })
             .build()
+    }
+
+    /**
+     * **getchu 专用 DNS**（照 Han1meViewer `HDns.getchuIps` 的写法）。
+     *
+     * 参考实现里 `lookup("www.getchu.com")` 直接返回这两个 IP，绕开 DoH / 系统 DNS / 劫持。
+     * 我们不把 IP 当「换地址」用，只是**钉死真实源站**：
+     * 一旦系统 DNS 被污染或 DoH 给了个奇怪的 CDN，页面会静默变成别的东西。
+     * 拿不到时回落系统 DNS（不让钉死成为新的单点故障）。
+     */
+    private val GETCHU_IPS = listOf("210.155.150.166", "210.155.150.145")
+
+    private val getchuDns: okhttp3.Dns = object : okhttp3.Dns {
+        override fun lookup(hostname: String): List<java.net.InetAddress> {
+            if (hostname.equals("www.getchu.com", true) || hostname.equals("getchu.com", true)) {
+                val pinned = GETCHU_IPS.mapNotNull { ip ->
+                    runCatching { java.net.InetAddress.getByAddress(hostname, java.net.InetAddress.getByName(ip).address) }.getOrNull()
+                }
+                if (pinned.isNotEmpty()) return pinned
+            }
+            return okhttp3.Dns.SYSTEM.lookup(hostname)
+        }
+    }
+
+    /**
+     * 出口不可用时的「改走直连」截止时间（0 = 没有降级）。
+     *
+     * 上一版（355）把出口写死成节点，于是节点被 getchu deny 时**整页永远 403**、
+     * 用户只能自己切节点。现在改成：403 / 超时一次就降级成直连，10 分钟后允许再试节点。
+     */
+    @Volatile
+    private var egressDirectUntil: Long = 0L
+
+    /** 本次降级发生在什么时候（日志/界面诊断用）。 */
+    @Volatile
+    private var egressNote: String = ""
+
+    /** 当前 getchu 走的是哪条出口（供界面/日志显示）。 */
+    fun egressLabel(): String = when {
+        egressDirectUntil > System.currentTimeMillis() -> "直连（节点被拒，自动降级）"
+        com.han1me.lab.GlobalProxy.active -> "节点"
+        else -> "直连（未启用节点）"
     }
 
     /** 月份页缓存（10 分钟）：来回翻月份、返回列表时不再重复握手。 */
@@ -144,13 +260,84 @@ object HplayGetchu {
     private val detailCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Detail, Long>>()
     private const val DETAIL_TTL_MS = 30 * 60_000L
 
-    /** GET 取页面，**按 EUC-JP 解码**（照参考实现的 GETCHU_CHARSET）。 */
+    /**
+     * GET 取页面，**按 EUC-JP 解码**（照参考实现的 GETCHU_CHARSET），并带**出口自动降级**。
+     *
+     * 为什么需要降级：getchu 的 nginx 会按出口 IP 判 deny（回 403 + 199 字节的 deny 页）。
+     * 355 版把出口写死成节点，于是「换个节点就整页 403」，用户只能自己去切；
+     * 354 版写死成直连，于是在直连被墙的网络下又整页打不开。
+     * 两版都是在赌一个出口 —— 现在改成**先按用户要求走节点，被拒就自动改直连，10 分钟后允许重试**。
+     */
     private fun fetch(url: String): String {
+        val first = runCatching { getPage(url) }
+        first.getOrNull()?.let { return it }
+        val err = first.exceptionOrNull()
+        val msg = err?.message.orEmpty()
+        // 只有「出口被拒」（403）与「连不上」（超时 / 重置 / 握手失败）才降级；
+        // 404 / 解析错误之类降级没有意义，直接抛出。
+        val egressProblem = msg.contains("403") ||
+            msg.contains("timeout", true) ||
+            msg.contains("timed out", true) ||
+            msg.contains("reset", true) ||
+            msg.contains("unexpected end of stream", true) ||
+            msg.contains("Failed to connect", true) ||
+            msg.contains("handshake", true)
+        if (!egressProblem) throw err ?: IllegalStateException("请求失败")
+        if (com.han1me.lab.GlobalProxy.active && egressDirectUntil <= System.currentTimeMillis()) {
+            // 记下降级，让后续请求（含本次重试）都走直连
+            egressDirectUntil = System.currentTimeMillis() + EGRESS_FALLBACK_MS
+            egressNote = msg.take(80)
+            com.han1me.lab.LabLog.i("getchu", "节点出口被拒（" + msg.take(60) + "）→ 自动改直连，10 分钟内不再试节点")
+            val retry = runCatching { getPage(url) }
+            retry.getOrNull()?.let { return it }
+            throw IllegalStateException("节点与直连都失败 · 节点：" + msg + " · 直连：" + (retry.exceptionOrNull()?.message ?: "?"))
+        }
+        throw err ?: IllegalStateException("请求失败")
+    }
+
+    /** 降级后多久允许再试节点（10 分钟：节点被换掉后不用等太久）。 */
+    private const val EGRESS_FALLBACK_MS = 10 * 60_000L
+
+    /**
+     * 实际发一次请求（出口由 http 的 proxySelector 决定）。
+     *
+     * ★★★ 第 357 轮：**带连接级重试**。
+     *
+     * 真机实测（经节点，同一请求连发 5 次）：success/000 交替出现 ——
+     * 000 是「连接被对端掐断」（SOCKS 隧道里 RST 或握手中断），**不是 403**。
+     * 上一版一次失败就直接抛给界面，用户看到的就是「有时有有时没有」。
+     * 这里对**连接层失败**重试一次（间隔 400ms）：
+     *   · 403 不重试（出口被拒，重试没意义，交给 fetch 去降级）；
+     *   · 超时 / RST / 握手中断 重试一次。
+     *
+     * 请求头照 Han1mePlus 的 `GetchuApi._headers` + Viewer 的 `GetchuInterceptor`
+     * 逐条对齐：Accept / Accept-Language 用参考实现的完整写法（我们原来写的是简写）。
+     */
+    private fun getPage(url: String): String {
+        var last: Throwable? = null
+        for (attempt in 0 until 2) {
+            val r = runCatching { getPageOnce(url) }
+            r.getOrNull()?.let { return it }
+            val t = r.exceptionOrNull() ?: continue
+            last = t
+            // 403 = 出口被拒；不在这里重试，让 fetch() 去降级
+            if ((t.message ?: "").contains("403")) throw t
+            if (attempt == 0) {
+                com.han1me.lab.LabLog.i("getchu", "连接层失败，重试一次：" + (t.message ?: t.javaClass.simpleName))
+                runCatching { Thread.sleep(400L) }
+            }
+        }
+        throw last ?: IllegalStateException("请求失败")
+    }
+
+    /** 单次请求（不含重试）。 */
+    private fun getPageOnce(url: String): String {
         val req = okhttp3.Request.Builder()
             .url(url)
             .header("User-Agent", UA)
-            .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-            .header("Accept-Language", "ja,en;q=0.8")
+            // 照参考实现（Viewer GetchuInterceptor / Plus GetchuApi）的完整 Accept 串
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
             .header("Cache-Control", "no-cache")
             // ★ 第 77 轮真机踩坑：**不带这个 Cookie，详情页会返回「年齢認証ページ」**，
             //   参考实现正是用 GetchuInterceptor 给所有请求加这个 cookie（此处照抄）。
@@ -159,9 +346,12 @@ object HplayGetchu {
             .build()
         http.newCall(req).execute().use { resp ->
             val code = resp.code
-            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            // ★★★ 第 357 轮：403 要单独识别 —— 它是「出口被拒」，可降级；
+            //   404 之类是「页面不存在」，降级没有意义。
+            if (code == 403) throw IllegalStateException("HTTP 403（出口被站点拒绝）")
+            if (code !in 200..299) throw IllegalStateException("HTTP " + code)
             val raw = resp.body?.bytes() ?: ByteArray(0)
-            if (raw.isEmpty()) throw IllegalStateException("HTTP $code（空正文）")
+            if (raw.isEmpty()) throw IllegalStateException("HTTP " + code + "（空正文）")
             // ★ EUC-JP（实测：按 utf-8 解码会失败，按 euc-jp 成功且「発売」等关键词命中）
             return String(raw, Charset.forName("EUC-JP"))
         }

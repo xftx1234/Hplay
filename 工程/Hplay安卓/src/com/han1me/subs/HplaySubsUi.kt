@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -114,12 +117,24 @@ fun SubscriptionsContent(
             val have = videos.map { it.code }.toHashSet()
             val fresh = r.videos.filter { have.add(it.code) }
             if (fresh.isEmpty()) {
-                // 空页 = 到底（与参考实现一致：`if (info.subscriptionsVideos.isNotEmpty()) … else hasMore = false`）
-                endReached = true
-                if (r.error.isNotBlank()) loadMoreError = r.error
+                // ★★★ 第 357 轮：**"空页"不等于"到底"**。
+                //
+                // 服务端在登录态失效时会给一个 200 的跳登录空壳页（342 字节），
+                // 解析出来就是 0 个视频。上一版把它当"到底"，于是用户看到
+                // 「没有更多了」而页面上明明还有一堆没加载的卡片。
+                //
+                // 现在：带 error 的空页 = **这次取失败**，允许重试；
+                // 只有服务端明确给了正常页面且确实没有新卡片，才算到底。
+                if (r.error.isNotBlank()) {
+                    loadMoreError = r.error
+                    // 不置 endReached，用户点一下就能重试
+                } else {
+                    endReached = true
+                }
             } else {
                 videos = videos + fresh
                 page = next
+                loadMoreError = ""
             }
             loadingMore = false
         }
@@ -127,12 +142,19 @@ fun SubscriptionsContent(
 
     LaunchedEffect(Unit) { reload() }
 
-    // ★ 触底预取：滑到距底部 800px 内就请求下一页（不等到底才转圈）。
-    LaunchedEffect(scroll.value, scroll.maxValue, loading, loadingMore, endReached) {
-        if (loading || loadingMore || endReached) return@LaunchedEffect
-        if (scroll.maxValue <= 0) return@LaunchedEffect
-        if (scroll.value >= scroll.maxValue - 800) loadMore()
+    // 诊断（第 357 轮）：reload 结果也记一条 —— 需要知道第 1 页到底拿到多少视频。
+    androidx.compose.runtime.LaunchedEffect(videos.size, loading) {
+        com.han1me.lab.LabLog.i(
+            "subs",
+            "状态 videos=" + videos.size + " artists=" + artists.size +
+                " page=" + page + " endReached=" + endReached + " loading=" + loading +
+                " err=" + error.take(60),
+        )
     }
+
+    // ★ 第 357 轮：原来的「scroll.value >= maxValue - 800」预取判据已删除 ——
+    //   它依赖 verticalScroll 的 maxValue，而列表换成 LazyColumn 后没有任何东西
+    //   会再写这个 scroll。新的判据在 LazyColumn 那边用 listState 实现（见下）。
 
     Column(Modifier.fillMaxSize().background(HplaySurfaceLow)) {
         // ---------- 顶栏 ----------
@@ -176,14 +198,70 @@ fun SubscriptionsContent(
             return@Column
         }
 
-        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = 74.dp)) {
-            artistSection(
-                artists = artists,
-                onPick = { name -> onSearchArtist(name) },
-            )
-            // ---------- 订阅视频（两列网格） ----------
-            Spacer(Modifier.height(16.dp))
-            videos.chunked(2).forEach { pair ->
+        // ★★★ 第 357 轮（用户要求「视频卡片加载速度完全优化」）：**换成 LazyColumn**。
+        //
+        // 原来这里是 `Column + verticalScroll + videos.chunked(2).forEach` ——
+        // 表面上是两列网格，实际上是**一次性把所有卡片全部组合出来**：
+        //   · 分页到第 5 页（≈100 个视频）时，100 张卡片在同一次组合里全部创建，
+        //     每张都立刻发一个封面请求 —— 一屏只看得见 6 张，剩下 94 张在抢带宽；
+        //   · 结果就是用户看到的「翻页越来越慢、白框越来越多」；
+        //   · 而且 verticalScroll 的 maxValue 随卡片数线性膨胀，
+        //     触底判据 `scroll.value >= maxValue - 800` 的语义也跟着漂。
+        //
+        // 参考实现（Han1meViewer 的 SubscriptionContent）用的是 **LazyVerticalGrid**：
+        // 只组合可见项，滚出屏幕的会被回收，图片请求自然跟着停。
+        // 我们没有 LazyVerticalGrid 的可用依赖（依赖清单里没有 foundation-grid），
+        // 但 `LazyColumn` 有 —— 用「每个 item 是一行两卡」等价实现，
+        // 行为与 LazyVerticalGrid(columns=2) 一致：**只组合可见行**。
+        //
+        // 顺带把触底预取改成 listState 口径（原来的 scroll.value 判据依赖
+        // 「全部组合完」才会稳定的 maxValue，换成 Lazy 后会失效）。
+        val listState = rememberLazyListState()
+        // ★★★ 第 357 轮（真机实测：滚到底没有触发下一页）：**判据要能自己反复求值**。
+        //
+        // 上一版把 `listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index` 当
+        // `LaunchedEffect` 的 key —— 那是**组合期的一次性读**：key 值不变就再也不进 effect，
+        // 于是「滚到底」这个事实永远不会被观察到（真机日志：订阅页 12 次请求全是 page=1）。
+        //
+        // 正确做法是 `snapshotFlow`：它把状态读取包成一个 Flow，
+        // **每次 layoutInfo 变化都会重新求值并 emit**，滚一下就有新值，
+        // 这也是 Compose 官方对「滚动位置驱动逻辑」的标准写法（不要用 key 快照）。
+        // ★★★ 第 357 轮·第二次修（真机实测：snapshotFlow 版本仍然一次都没触发）。
+        //
+        // 上一版用 `snapshotFlow { listState.layoutInfo }.collect { ... }`，
+        // 理论上每次滚动都会重新求值。真机结果：**依然只有 page=1 的请求**。
+        //
+        // 原因是 collect 里读的 `loading / loadingMore / endReached` 是**普通快照变量**，
+        // 它们的变化**不会**让 snapshotFlow 的 block 重跑（block 里只读了 layoutInfo）。
+        // 于是首帧（此时 loading=true）emit 一次、被 return 掉之后，
+        // 后续即使列表填满、即使用户滚到底，也没有任何东西能再唤醒这段逻辑。
+        //
+        // 换成本轮的做法：**让「位于列表末尾的那一项」自己触发**。
+        // LazyColumn 只组合可见项 —— footer 被组合，就等于用户已经滚到末尾附近；
+        // footer 不可见时它根本不存在，也就不会误触发。这比任何 index 运算都可靠，
+        // 也是 Compose 里做无限滚动的常见写法。
+        //
+        // `LaunchedEffect(videos.size)`：每成功追加一页，effect 重启一次，
+        // 于是「加完一页后如果还在底部，就继续加下一页」自然串起来，直到 endReached。
+        // 上面那个 snapshotFlow 整段删除。
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 74.dp),
+        ) {
+            item(key = "artists") {
+                artistSection(
+                    artists = artists,
+                    onPick = { name -> onSearchArtist(name) },
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+            // ---------- 订阅视频（每行两卡；key 用视频 code 去重） ----------
+            items(
+                items = videos.chunked(2),
+                key = { pair -> pair.joinToString("|") { it.code.ifBlank { it.title } } },
+            ) { pair ->
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -195,28 +273,51 @@ fun SubscriptionsContent(
                 }
             }
             // ---------- 底部状态 ----------
+            item(key = "footer") {
+            // ★★★ 第 357 轮·第二次修：**这一项被组合 = 用户已到末尾**，就在这里取下一页。
+            //   详见上面删除 snapshotFlow 那段注释。
+            androidx.compose.runtime.LaunchedEffect(videos.size, endReached, loadingMore) {
+                // 诊断（第 357 轮）：footer 组合 / 触发条件都记一条，便于真机确认。
+                com.han1me.lab.LabLog.i(
+                    "subs",
+                    "footer 组合 videos=" + videos.size + " endReached=" + endReached +
+                        " loadingMore=" + loadingMore + " loading=" + loading,
+                )
+                if (!endReached && !loadingMore && !loading && videos.isNotEmpty()) {
+                    com.han1me.lab.LabLog.i("subs", "footer 触发 loadMore，当前 page=" + page)
+                    loadMore()
+                }
+            }
             Spacer(Modifier.height(10.dp))
             Box(
                 Modifier.fillMaxWidth().padding(vertical = 14.dp),
                 contentAlignment = Alignment.Center,
             ) {
+                // ★ 第 357 轮：错误态**不再要求 endReached**。
+                //   上一版只在「已经判定到底」时才显示错误，而这一轮把
+                //   「带错误的空页」从"到底"里拆了出来 —— 若不改这里，
+                //   取第 2 页失败会显示成「上滑继续加载」，用户永远看不出发生了什么。
+                val hasErr = loadMoreError.isNotBlank()
                 Text(
                     when {
                         loadingMore -> "正在加载更多…"
-                        endReached && loadMoreError.isNotBlank() -> loadMoreError
+                        hasErr -> loadMoreError
                         endReached -> "没有更多了"
                         else -> "上滑继续加载"
                     },
-                    color = TextFaint, fontSize = 11.5.sp,
-                    modifier = if (endReached && loadMoreError.isNotBlank()) {
+                    color = if (hasErr) com.han1me.HplayErrorSoft else TextFaint,
+                    fontSize = 11.5.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = if (hasErr) {
                         Modifier.clip(RoundedCornerShape(14.dp)).background(CardColorSoft)
-                            .clickable { endReached = false; loadMore() }
+                            .clickable { loadMoreError = ""; loadMore() }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     } else Modifier,
                 )
             }
             Spacer(Modifier.height(20.dp))
-        }
+            }   // ← item(key = "footer") 收尾
+        }   // ← LazyColumn 收尾
     }
 }
 

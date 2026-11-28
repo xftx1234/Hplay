@@ -437,6 +437,24 @@ def upstream():
         sys.stdout.write(_r355.stderr or "")
         raise SystemExit("[第355轮规则未通过] 构建已中止")
 
+    # ★ 第 357 轮：**覆盖层转场动画 + 视频卡片封面预热**（规则在 tools/round357.py）。
+    #
+    # 为什么这两件事放同一轮：
+    #   · 覆盖层转场：用户报「点击快捷入口的几个板块均没有转场动画覆盖」；
+    #   · 卡片预热：用户报「各板块以及页面视频卡片的加载速度」要全面优化。
+    # 两者都是「用户可见的观感/速度」，且都只动 gen（不动接口口径），风险同级。
+    #
+    # 位置：round355 之后、logwire 之前 —— 它依赖 round355 之后定形的 gen 代码，
+    # 而 logwire 只扫 OkHttpClient.Builder，与本轮无交集。
+    _r357 = subprocess.run([sys.executable, str(ROOT / "tools" / "round357.py")],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    for line in (_r357.stdout or "").splitlines():
+        if line.strip():
+            print(line)
+    if _r357.returncode != 0:
+        sys.stdout.write(_r357.stderr or "")
+        raise SystemExit("[第357轮规则未通过] 构建已中止")
+
     # ★★★ 第 334 轮：**日志拦截器接线**（gen + src 两处都要）。
     #
     # 全项目 14 个 OkHttpClient.Builder（gen 8 + src 6），逐个手改不可维护。

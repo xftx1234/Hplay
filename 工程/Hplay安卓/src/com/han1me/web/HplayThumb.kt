@@ -426,6 +426,22 @@ fun HplayThumb(
 private val BLANK = Any()
 
 /**
+ * **预取一张封面**（第 357 轮，供 [HplayPrefetch] 调用）。
+ *
+ * 走的是和卡片完全同一条链路（`loadThumb`），所以预热结果会进
+ * 内存缓存与磁盘缓存 —— 卡片真正组合时 `cacheGet` 直接命中，第一帧就有图。
+ *
+ * 用卡片解码宽度（[CARD_DECODE_W]）：预热出来的缓存键必须和卡片查的键一致，
+ * 否则预热的 1000px 与卡片的 480px 是两个键，等于白拉。
+ */
+suspend fun prefetchOne(url: String) {
+    if (url.isBlank()) return
+    val key = ck(url, CARD_DECODE_W)
+    if (cacheGet(key) != null) return          // 内存已有，什么都不用做
+    runCatching { loadThumb(url, CARD_DECODE_W) }
+}
+
+/**
  * ★★★ 第 340 轮（用户报「收藏页切换页面就重载，浪费」）：**已解析结果的进程级备忘**。
  *
  * 为什么要它：HplayThumb 内部用 `remember(url) { mutableStateOf(null) }` 持状态，
