@@ -487,6 +487,20 @@ def upstream():
         sys.stdout.write(_r359.stderr or "")
         raise SystemExit("[第359轮规则未通过] 构建已中止")
 
+    # ★ 第 360 轮：**本地下载页的转场接上**（规则在 tools/round360.py）。
+    # 用户报「本地下载板块的转场动画还没有接」。它是 7 个快捷入口里唯一一个
+    # 至今仍是纯淡入淡出的（fadeIn/fadeOut 360ms）—— 第 357 轮的判据是"裸 if"，
+    # 而它当时已经是 AnimatedVisibility，于是被跳过。本轮换成与其余 7 处同一套规格。
+    _r360 = subprocess.run([sys.executable, str(ROOT / "tools" / "round360.py")],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    for line in (_r360.stdout or "").splitlines():
+        if line.strip():
+            print(line)
+    if _r360.returncode != 0:
+        sys.stdout.write(_r360.stderr or "")
+        raise SystemExit("[第360轮规则未通过] 构建已中止")
+
     # ★★★ 第 334 轮：**日志拦截器接线**（gen + src 两处都要）。
     #
     # 全项目 14 个 OkHttpClient.Builder（gen 8 + src 6），逐个手改不可维护。
