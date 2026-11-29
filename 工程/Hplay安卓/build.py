@@ -455,6 +455,22 @@ def upstream():
         sys.stdout.write(_r357.stderr or "")
         raise SystemExit("[第357轮规则未通过] 构建已中止")
 
+    # ★ 第 358 轮：**新番预告拆成表层/里层**（规则在 tools/round358.py）。
+    #
+    # 用户实测发现参考实现是两层：表层 = hanime1.me 的「新番預告」搜索第一页
+    #（不挑出口 IP，只有最新本月）；里层 = 顶栏日历按钮 → Getchu（按月翻，可能被出口拒）。
+    # 上一版把整页接到 Getchu，于是 getchu 一 403 整页废 —— 本轮拆开。
+    #
+    # 位置：round357 之后、logwire 之前（它改的正是 round357 定形后的那处 getchu 覆盖层接线）。
+    _r358 = subprocess.run([sys.executable, str(ROOT / "tools" / "round358.py")],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    for line in (_r358.stdout or "").splitlines():
+        if line.strip():
+            print(line)
+    if _r358.returncode != 0:
+        sys.stdout.write(_r358.stderr or "")
+        raise SystemExit("[第358轮规则未通过] 构建已中止")
+
     # ★★★ 第 334 轮：**日志拦截器接线**（gen + src 两处都要）。
     #
     # 全项目 14 个 OkHttpClient.Builder（gen 8 + src 6），逐个手改不可维护。

@@ -5,16 +5,22 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -35,180 +43,413 @@ import androidx.compose.ui.unit.sp
 import com.han1me.AccentRed
 import com.han1me.CardColor
 import com.han1me.CardColorSoft
+import com.han1me.HplayOnSurface
+import com.han1me.HplaySurfaceContainer
+import com.han1me.HplaySurfaceLow
 import com.han1me.TextDim
 import com.han1me.TextFaint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.han1me.HplayOnSurface
-import com.han1me.HplaySurfaceContainer
-import com.han1me.HplaySurfaceLow
-import com.han1me.HplayOutline
 
 /**
- * **新番预告页**（第 77 轮，照 Han1meViewer 的 PreviewScreen 复刻）。
+ * **新番预告页（表层）** —— 第 358 轮重构，照 Han1meViewer 的
+ * `ui/screen/home/preview/PreviewContent.kt` + `PreviewScreen.kt` 复刻。
  *
- * 对齐用户截图 1：
- *  · 顶栏 `← 2026/10 里番新番列表` + 日历图标 + 报表图标；
- *  · **月份页签**：`2026/9` / `2026/11` 两枚（上一月 / 下一月），当前月高亮；
- *  · 有数据 → 按发售日分组的预告卡（点进**详情页**）；
- *  · 无数据 → **空态**：提示 + 「查看 Getchu 预告」按钮（照截图的引导）。
+ * ## 这轮改掉的根本性错误
  *
- * 参考源码：ui/screen/home/preview/PreviewScreen.kt / PreviewContent.kt。
- * 数据来自已实现的 [com.han1me.getchu.HplayGetchu]（端点、EUC-JP、解析均已对齐）。
+ * 上一版（第 77 轮）把这一页**直接接到 Getchu**：顶栏写「2026/11 里番新番列表」，
+ * 正文就是 Getchu 的月度商品列表。于是 Getchu 一被出口拒（403）或超时，
+ * **整页新番预告就废了** —— 而用户实测发现参考实现根本不是这个结构。
  *
- * 用户要求：「新番预告不用在设置页单独做板块，合并到顶栏新番预告里就行」。
- * 所以本页是**顶栏「新番預告」页签**的目标页，不再有独立的设置入口。
+ * 参考实现是**两层**：
+ *
+ * | 层 | 数据源 | 是否挑 IP | 月份 |
+ * |---|---|---|---|
+ * | 表层（本页） | hanime1.me 的「新番預告」搜索第一页 | **不挑**，任何出口都出得来 | 只有最新本月 |
+ * | 里层（右上角日历按钮） | Getchu 的 month_title | 会按出口 IP 判 deny | 可按月翻 ±12 |
+ *
+ * 用户的原话把这件事说得很准：「表层是不辨别 ip 的，然后里层按钮，可以查看各个月度新番的才是 getchu。
+ * 表层任何 ip 都可以显示新番，但只有最新本月」。本页即表层，onOpenGetchu 即里层入口。
+ *
+ * ## 版式（逐块对齐参考实现）
+ *
+ * 顶栏 = 返回 + 「<月份> 里番新番列表」 + 日历按钮；
+ * 正文 = 顶部大图 → 横向缩略图轨道（与 pager 双向联动）→ 预告卡（封面 + 渐变 + 标题 /
+ *        品牌·上映日 + 「播放预告」/ 简介 / 标签 / 预告图横排）。
+ *
+ * ## 与参考实现的差异（如实说明）
+ *
+ *  · **不做月份切换**。参考实现的 `SHOW_MONTH_SWITCH = false`（源码里就这么写死的，
+ *    注释是「網站改版後搜索結果不再按月份區分，暫時隱藏月份切換按鈕」）——
+ *    因为表层只有最新本月，翻月是假的。本页同样不摆假按钮。
+ *  · **不做评论按钮**。参考实现顶栏第三颗是评论（要 previews 的评论接口），
+ *    我们没有这条后端，摆上去就是死按钮。
+ *  · **卡片不显示拿不到的字段**：上映日/品牌取不到就不画，不编。
  */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun HanimePreviewContent(
     onBack: () -> Unit,
-    onOpenDetail: (String, String) -> Unit,
+    /** 点「播放预告」→ 走宿主已有的详情链路（openDetail）。参数：(videoCode, title)。 */
+    onOpenVideo: (String, String) -> Unit = { _, _ -> },
+    /** 右上角日历 → Getchu 月度新番（里层）。 */
     onOpenGetchu: () -> Unit,
+    /**
+     * 兼容旧签名：上一版宿主把卡片跳转接到这里（当时卡片是 Getchu 的商品）。
+     * 表层已经没有这条路，参数保留但不再被调用，免得宿主的接线要跟着改一遍。
+     */
+    onOpenDetail: (String, String) -> Unit = { _, _ -> },
 ) {
-    var monthCode by remember { mutableStateOf(com.han1me.getchu.HplayGetchu.currentMonthCode()) }
-    var page by remember { mutableStateOf<com.han1me.getchu.HplayGetchu.Page?>(null) }
+    var page by remember { mutableStateOf<HplayHanimePreview.Page?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var reload by remember { mutableStateOf(0) }
+    var viewPics by remember { mutableStateOf<List<String>>(emptyList()) }
+    var selected by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
 
-    fun load(code: String) {
-        monthCode = code
+    val monthCode = remember { HplayHanimePreview.currentMonthCode() }
+    val monthLabel = remember(monthCode) { HplayHanimePreview.monthLabel(monthCode) }
+
+    LaunchedEffect(reload) {
         loading = true
-        scope.launch {
-            val p = withContext(Dispatchers.IO) { com.han1me.getchu.HplayGetchu.load(code) }
-            page = p
-            loading = false
+        val p = withContext(Dispatchers.IO) { HplayHanimePreview.load(monthCode) }
+        page = p
+        loading = false
+    }
+
+    val items = page?.items.orEmpty()
+    val pager = rememberPagerState(pageCount = { items.size.coerceAtLeast(1) })
+    val tourState = rememberLazyListState()
+
+    // 缩略图轨道跟随 pager；点轨道也回推 pager（参考实现双向联动）
+    LaunchedEffect(pager.settledPage, items.size) {
+        if (items.isEmpty()) return@LaunchedEffect
+        selected = pager.settledPage.coerceIn(items.indices)
+        runCatching { tourState.animateScrollToItem(selected) }
+    }
+
+    // 卡片进入当前页 → 从详情页补简介/标签/品牌（照参考实现 enrichPreview）
+    LaunchedEffect(pager.settledPage, items.size) {
+        val cur = items.getOrNull(pager.settledPage.coerceAtLeast(0)) ?: return@LaunchedEffect
+        if (cur.intro.isNotBlank() && cur.tags.isNotEmpty()) return@LaunchedEffect
+        val merged = withContext(Dispatchers.IO) { HplayHanimePreview.enrich(cur) }
+        if (merged == cur) return@LaunchedEffect
+        page = page?.let { p ->
+            p.copy(items = p.items.map { if (it.videoCode == merged.videoCode) merged else it })
         }
     }
-    LaunchedEffect(Unit) { load(com.han1me.getchu.HplayGetchu.currentMonthCode()) }
 
     Column(Modifier.fillMaxSize().background(HplaySurfaceLow)) {
-        // ---------- 顶栏 ----------
+        // ---------------- 顶栏 ----------------
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
         ) {
             Text(
                 "←", color = Color.White, fontSize = 20.sp, textAlign = TextAlign.Center,
-                modifier = Modifier.width(38.dp).height(38.dp).clip(RoundedCornerShape(19.dp))
+                modifier = Modifier.size(38.dp).clip(RoundedCornerShape(19.dp))
                     .background(HplaySurfaceContainer).clickable { onBack() }.padding(top = 4.dp),
             )
             Spacer(Modifier.width(10.dp))
             Text(
-                com.han1me.getchu.HplayGetchu.monthLabel(monthCode) + " 里番新番列表",
+                monthLabel + " 里番新番列表",
                 color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
             )
+            // 日历 = Getchu 月度新番（**里层**）。表层与它无关，出口被拒也不影响本页。
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(38.dp).clip(RoundedCornerShape(19.dp))
+                    .background(AccentRed).clickable { onOpenGetchu() },
+            ) {
+                Text("📅", fontSize = 17.sp)
+            }
         }
 
-        // ---------- 月份页签（照截图：左右两个月份块） ----------
-        val prev = com.han1me.getchu.HplayGetchu.shiftMonthCode(monthCode, -1)
-        val next = com.han1me.getchu.HplayGetchu.shiftMonthCode(monthCode, 1)
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp),
-        ) {
-            MonthTab(com.han1me.getchu.HplayGetchu.monthLabel(prev), false, Modifier.weight(1f)) { load(prev) }
-            MonthTab(com.han1me.getchu.HplayGetchu.monthLabel(next), false, Modifier.weight(1f)) { load(next) }
-        }
+        // ---------------- 正文 ----------------
+        when {
+            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                com.han1me.ui.HplayLoadMark(markSize = 34.dp)
+            }
 
-        // ---------- 正文 ----------
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                .padding(start = 14.dp, end = 14.dp, bottom = 74.dp),
-        ) {
-            val p = page
-            when {
-                loading -> Box(Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
-                    Text("正在获取 " + com.han1me.getchu.HplayGetchu.monthLabel(monthCode) + " 的新番预告…", color = TextDim, fontSize = 12.sp)
+            items.isEmpty() -> EmptyPreview(
+                monthLabel = monthLabel,
+                reason = page?.error.orEmpty(),
+                onRetry = { reload++ },
+                onOpenGetchu = onOpenGetchu,
+            )
+
+            else -> {
+                // 进页面就预热前 12 张封面（与列表页同一条缓存链路，入屏第一帧就有图）
+                LaunchedEffect(items.size) {
+                    com.han1me.web.HplayPrefetch.warm(items.map { it.cover }, 12)
                 }
-                p == null || p.groups.isEmpty() -> {
-                    // **空态**（照截图 1：安抚 + 引导去 Getchu）
-                    Column(
-                        Modifier.fillMaxWidth().padding(top = 30.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text("😢", fontSize = 46.sp)
-                        Spacer(Modifier.height(10.dp))
-                        Text("新番列表", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "站方正在更新新番预告页面，可先查看 Getchu 新番预告。" +
-                                "Getchu 可能需要 VPN 才能正常访问。",
-                            color = TextDim, fontSize = 12.sp, lineHeight = 19.sp,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(Modifier.height(16.dp))
-                        Text(
-                            "查看 Getchu 预告", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clip(RoundedCornerShape(18.dp)).background(AccentRed)
-                                .clickable { onOpenGetchu() }.padding(horizontal = 20.dp, vertical = 10.dp),
-                        )
-                        if (p?.error?.isNotBlank() == true) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(p.error, color = TextFaint, fontSize = 10.5.sp, textAlign = TextAlign.Center)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 88.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // 顶部大图（拿不到大图就用首张封面）
+                    item(key = "header") {
+                        val pic = page?.headerPic?.takeIf { it.isNotBlank() }
+                            ?: items.firstOrNull()?.cover.orEmpty()
+                        Box(Modifier.fillMaxWidth().height(200.dp)) {
+                            if (pic.isNotBlank()) {
+                                com.han1me.web.HplayThumb(
+                                    pic, null, Modifier.fillMaxSize(),
+                                    decodeMaxW = 1200, contentScale = ContentScale.Crop,
+                                )
+                            }
+                            Box(
+                                Modifier.fillMaxSize().background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, HplaySurfaceLow.copy(alpha = 0.94f)),
+                                    ),
+                                ),
+                            )
                         }
                     }
-                }
-                else -> {
-                    p.groups.forEach { g ->
-                        Spacer(Modifier.height(12.dp))
-                        Text(g.releaseDate, color = HplayOnSurface, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(7.dp))
-                        g.items.forEach { it0 ->
-                            Row(
-                                verticalAlignment = Alignment.Top,
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)
-                                    .clip(RoundedCornerShape(10.dp)).background(CardColor)
-                                    .clickable { onOpenDetail(it0.id, it0.title) }
-                                    .padding(10.dp),
+
+                    // 横向缩略图轨道（选中项高亮）
+                    if (items.size > 1) {
+                        item(key = "tour") {
+                            LazyRow(
+                                state = tourState,
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Box(
-                                    Modifier.width(82.dp).height(112.dp).clip(RoundedCornerShape(7.dp))
-                                        .background(HplaySurfaceContainer),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (it0.cover.isNotBlank()) {
-                                        com.han1me.web.HplayThumb(it0.cover, it0.title, Modifier.fillMaxSize())
-                                    } else {
-                                        Text("🎬", color = HplayOutline, fontSize = 20.sp)
+                                itemsIndexed(
+                                    items,
+                                    key = { i, it0 -> it0.videoCode.ifBlank { "tour-" + i } },
+                                ) { index, it0 ->
+                                    Box(
+                                        Modifier.width(84.dp).height(116.dp)
+                                            .clip(RoundedCornerShape(14.dp)).background(CardColor)
+                                            .clickable {
+                                                scope.launch { pager.animateScrollToPage(index) }
+                                            },
+                                    ) {
+                                        if (it0.cover.isNotBlank()) {
+                                            com.han1me.web.HplayThumb(
+                                                it0.cover, it0.videoTitle, Modifier.fillMaxSize(),
+                                                decodeMaxW = 320,
+                                            )
+                                        }
+                                        if (index == selected) {
+                                            Box(
+                                                Modifier.fillMaxSize()
+                                                    .background(AccentRed.copy(alpha = 0.22f)),
+                                            )
+                                        }
                                     }
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        it0.title, color = Color.White, fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (it0.brand.isNotBlank()) {
-                                        Spacer(Modifier.height(4.dp))
-                                        Text("品牌：" + it0.brand, color = TextDim, fontSize = 11.sp)
-                                    }
-                                    if (it0.price.isNotBlank()) {
-                                        Spacer(Modifier.height(3.dp))
-                                        Text(it0.price, color = TextFaint, fontSize = 11.sp)
-                                    }
-                                    Spacer(Modifier.height(6.dp))
-                                    Text("查看详情 ›", color = AccentRed, fontSize = 11.5.sp)
                                 }
                             }
                         }
                     }
-                    Spacer(Modifier.height(24.dp))
+
+                    // 预告卡（左右滑，与轨道联动）
+                    item(key = "pager") {
+                        HorizontalPager(
+                            state = pager,
+                            beyondViewportPageCount = 1,
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                        ) { p ->
+                            items.getOrNull(p)?.let { info ->
+                                PreviewCard(
+                                    info = info,
+                                    onOpenVideo = { onOpenVideo(info.videoCode, info.videoTitle) },
+                                    onOpenPics = { viewPics = info.pics },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 预告大图（参考实现的 PreviewImageViewerDialog）
+    if (viewPics.isNotEmpty()) {
+        PicViewer(urls = viewPics, onDismiss = { viewPics = emptyList() })
+    }
+}
+
+/** 一张预告卡（对齐参考实现 PreviewInfoCard）。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun PreviewCard(
+    info: HplayHanimePreview.Info,
+    onOpenVideo: () -> Unit,
+    onOpenPics: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(20.dp)).background(CardColor),
+    ) {
+        // 封面 + 底部渐变 + 标题压在图上
+        Box(Modifier.fillMaxWidth().height(220.dp)) {
+            if (info.cover.isNotBlank()) {
+                com.han1me.web.HplayThumb(
+                    info.cover, info.videoTitle, Modifier.fillMaxSize(),
+                    decodeMaxW = 900, contentScale = ContentScale.Crop,
+                )
+            } else {
+                Box(Modifier.fillMaxSize().background(HplaySurfaceContainer))
+            }
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(listOf(Color.Transparent, Color(0xE60D0D0F))),
+                ),
+            )
+            Column(
+                Modifier.align(Alignment.BottomStart).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (info.videoTitle.isNotBlank()) {
+                    Text(
+                        info.videoTitle, color = Color.White, fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (info.title.isNotBlank()) {
+                    Text(
+                        info.title, color = Color.White.copy(alpha = 0.82f), fontSize = 12.5.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // 品牌 / 发售日 ──────── [播放预告]
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    if (info.brand.isNotBlank()) {
+                        Text("品牌: " + info.brand, color = HplayOnSurface, fontSize = 12.5.sp)
+                    }
+                    if (info.releaseDate.isNotBlank()) {
+                        Text("上映日: " + info.releaseDate, color = HplayOnSurface, fontSize = 12.5.sp)
+                    }
+                }
+                if (info.videoCode.isNotBlank()) {
+                    Text(
+                        "播放预告", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(AccentRed)
+                            .clickable { onOpenVideo() }.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            if (info.intro.isNotBlank()) {
+                Text(
+                    info.intro, color = TextDim, fontSize = 12.sp, lineHeight = 19.sp,
+                    maxLines = 8, overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (info.tags.isNotEmpty()) {
+                androidx.compose.foundation.layout.FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    info.tags.take(8).forEach { tg ->
+                        Text(
+                            tg, color = TextDim, fontSize = 10.5.sp,
+                            modifier = Modifier.clip(RoundedCornerShape(10.dp))
+                                .background(CardColorSoft).padding(horizontal = 9.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+
+            if (info.pics.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(info.pics) { _, u ->
+                        Box(
+                            Modifier.width(128.dp).height(80.dp)
+                                .clip(RoundedCornerShape(12.dp)).background(HplaySurfaceContainer)
+                                .clickable { onOpenPics() },
+                        ) {
+                            com.han1me.web.HplayThumb(u, null, Modifier.fillMaxSize(), decodeMaxW = 480)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/** 月份页签（照截图的左右两块）。 */
+/** 空态（照参考实现：安抚 + 引导去 Getchu，并如实给出原因）。 */
 @Composable
-private fun MonthTab(label: String, active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Text(
-        label, color = if (active) Color.White else TextDim, fontSize = 13.sp,
-        textAlign = TextAlign.Center,
-        modifier = modifier.clip(RoundedCornerShape(9.dp))
-            .background(if (active) AccentRed else CardColorSoft)
-            .clickable { onClick() }.padding(vertical = 11.dp),
-    )
+private fun EmptyPreview(
+    monthLabel: String,
+    reason: String,
+    onRetry: () -> Unit,
+    onOpenGetchu: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("😢", fontSize = 46.sp)
+        Spacer(Modifier.height(10.dp))
+        Text("新番列表", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            monthLabel + " 暂时没有取到新番预告。站方的新番预告只在最新月份有，" +
+                "也可以点右上角日历查看 Getchu 的月度新番（Getchu 会按出口 IP 判放行，" +
+                "可能需要换线路）。",
+            color = TextDim, fontSize = 12.sp, lineHeight = 19.sp, textAlign = TextAlign.Center,
+        )
+        if (reason.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(reason, color = TextFaint, fontSize = 10.5.sp, textAlign = TextAlign.Center)
+        }
+        Spacer(Modifier.height(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "重试", color = HplayOnSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(18.dp)).background(CardColorSoft)
+                    .clickable { onRetry() }.padding(horizontal = 20.dp, vertical = 10.dp),
+            )
+            Text(
+                "查看 Getchu 预告", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(18.dp)).background(AccentRed)
+                    .clickable { onOpenGetchu() }.padding(horizontal = 20.dp, vertical = 10.dp),
+            )
+        }
+    }
+}
+
+/** 预告大图查看（左右滑）。 */
+@Composable
+private fun PicViewer(urls: List<String>, onDismiss: () -> Unit) {
+    val pager = rememberPagerState(pageCount = { urls.size })
+    androidx.activity.compose.BackHandler(enabled = true) { onDismiss() }
+    Box(Modifier.fillMaxSize().background(Color(0xF2000000))) {
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { p ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                com.han1me.web.HplayThumb(
+                    urls[p], null, Modifier.fillMaxSize(),
+                    decodeMaxW = 1600, contentScale = ContentScale.Fit,
+                )
+            }
+        }
+        Text(
+            (pager.currentPage + 1).toString() + " / " + urls.size,
+            color = Color.White, fontSize = 11.sp,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 40.dp)
+                .clip(RoundedCornerShape(10.dp)).background(Color(0x99000000))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+        Text(
+            "✕", color = Color.White, fontSize = 18.sp, textAlign = TextAlign.Center,
+            modifier = Modifier.align(Alignment.TopEnd).padding(top = 32.dp, end = 18.dp)
+                .size(36.dp).clip(RoundedCornerShape(18.dp)).background(Color(0x66000000))
+                .clickable { onDismiss() }.padding(top = 7.dp),
+        )
+    }
 }
