@@ -46,7 +46,17 @@ fun HplaySettingsLayer(
 ) {
     Box(Modifier.fillMaxSize()) {
         content()
-        if (HplaySettingsState.open) {
+        // ★★★ 第 359 轮（用户报「快捷入口几个板块点击后还是没有落实转场动画」）：
+        // 设置页这一层原来也是**裸 if** —— 第 357 轮只扫了 Han1meApp.kt 里的 if(show*)，
+        // 而设置是挂在 MainActivity 的独立覆盖层（HplaySettingsState.open），被漏掉了。
+        //
+        // 补上同一套 overlayEnter/overlayExit（从右整宽滑入 450ms + 淡入，
+        // 退出向右滑出 + 淡出），与其余 7 个覆盖层口径完全一致。
+        androidx.compose.animation.AnimatedVisibility(
+            visible = HplaySettingsState.open,
+            enter = overlayEnter,
+            exit = overlayExit,
+        ) {
             Box(
                 Modifier
                     .fillMaxSize()

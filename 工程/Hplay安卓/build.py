@@ -471,6 +471,22 @@ def upstream():
         sys.stdout.write(_r358.stderr or "")
         raise SystemExit("[第358轮规则未通过] 构建已中止")
 
+    # ★ 第 359 轮：**用户页「Getchu 预告」入口改成 Viewer 的两层结构 + 返回栈**（规则在 tools/round359.py）。
+    #
+    # 用户实测（Pixel 7 Pro / 1.1.102 日志）：只有 month_title.html 233 次，
+    # hanime1.me/search?genre=新番預告 一次都没有 —— 点的是快捷入口那颗，
+    # 它直接 showGetchu = true，绕过了第 358 轮做的表层。
+    # 本轮把入口改成先开表层，表层日历再进 Getchu，返回回表层。
+    _r359 = subprocess.run([sys.executable, str(ROOT / "tools" / "round359.py")],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    for line in (_r359.stdout or "").splitlines():
+        if line.strip():
+            print(line)
+    if _r359.returncode != 0:
+        sys.stdout.write(_r359.stderr or "")
+        raise SystemExit("[第359轮规则未通过] 构建已中止")
+
     # ★★★ 第 334 轮：**日志拦截器接线**（gen + src 两处都要）。
     #
     # 全项目 14 个 OkHttpClient.Builder（gen 8 + src 6），逐个手改不可维护。
